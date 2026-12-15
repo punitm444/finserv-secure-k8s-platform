@@ -1,3 +1,4 @@
+
 pipeline {
     agent any
 
@@ -8,6 +9,11 @@ pipeline {
         IMAGE_NAME = 'account-service'
         COSIGN_KEY = '/var/lib/jenkins/.config/cosign/cosign.key'
         COSIGN_PUBLIC_KEY = '/var/lib/jenkins/.config/cosign/cosign.pub'
+
+        K8S_CA_CERT = '/var/lib/jenkins/.config/k8s/ca.crt'
+        K8S_NAMESPACE = 'finserv-accounts'
+        K8S_DEPLOYMENT = 'account-service'
+        K8S_CONTAINER = 'account-service'
     }
 
     stages {
@@ -143,6 +149,76 @@ pipeline {
                           "$IMAGE_REF"
 
                         echo "Image signature verified successfully"
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy to Kubernetes') {
+            steps {
+                withCredentials([
+                    string(
+                        credentialsId: 'k8s-deployer-token',
+                        variable: 'K8S_TOKEN'
+                    ),
+                    string(
+                        credentialsId: 'k8s-api-server',
+                        variable: 'K8S_API_SERVER'
+                    )
+                ]) {
+                    sh '''
+                        set -eu
+
+                        export KUBECONFIG=/dev/null
+
+                        IMAGE_DIGEST=$(cat image-digest.txt)
+
+                        if ! printf '%s' "$IMAGE_DIGEST" |
+                             grep -Eq '^sha256:[a-f0-9]{64}$'; then
+                            echo "Invalid image digest"
+                            exit 1
+                        fi
+
+                        IMAGE_REF="$ECR_REGISTRY/$ECR_REPOSITORY@$IMAGE_DIGEST"
+
+                        echo "Deploying verified image:"
+                        echo "$IMAGE_REF"
+
+                        kubectl \
+                          --server="$K8S_API_SERVER" \
+                          --certificate-authority="$K8S_CA_CERT" \
+                          --token="$K8S_TOKEN" \
+                          set image \
+                          deployment/$K8S_DEPLOYMENT \
+                          $K8S_CONTAINER="$IMAGE_REF" \
+                          -n "$K8S_NAMESPACE"
+
+                        echo "Waiting for Kubernetes rollout..."
+
+                        kubectl \
+                          --server="$K8S_API_SERVER" \
+                          --certificate-authority="$K8S_CA_CERT" \
+                          --token="$K8S_TOKEN" \
+                          rollout status \
+                          deployment/$K8S_DEPLOYMENT \
+                          -n "$K8S_NAMESPACE" \
+                          --timeout=180s
+
+                        DEPLOYED_IMAGE=$(kubectl \
+                          --server="$K8S_API_SERVER" \
+                          --certificate-authority="$K8S_CA_CERT" \
+                          --token="$K8S_TOKEN" \
+                          get deployment "$K8S_DEPLOYMENT" \
+                          -n "$K8S_NAMESPACE" \
+                          -o jsonpath='{.spec.template.spec.containers[?(@.name=="account-service")].image}')
+
+                        if [ "$DEPLOYED_IMAGE" != "$IMAGE_REF" ]; then
+                            echo "Deployed image digest does not match!"
+                            exit 1
+                        fi
+
+                        echo "Kubernetes deployment successful"
+                        echo "Verified deployed image: $DEPLOYED_IMAGE"
                     '''
                 }
             }
